@@ -43,6 +43,11 @@ from Utilities.extract_lightning_mcap import (  # noqa: E402
     camera_values, read_camera_info, timestamp_ns, write_calibration, write_csv,
 )
 
+from Utilities.clid_renderer import (  # noqa: E402
+    read_component, synthetic_bayer, render, stereo_maps, render_rectified,
+    implementation_identity, runtime_identity, verify_selected_pixels,
+)
+
 DEFAULT_ARTIFACTS = Path('/mnt/share/nas/eph/clid-hdr-releases/clid-hdr-v634-release-2')
 RELEASE_MANIFEST_SHA256 = 'e4629a19c5ff9370b56b6fed7f2fb23746860c1471f1597dadfff2b1dd927739'
 SIDES = ('left', 'right')
@@ -309,64 +314,12 @@ def validate_coefficients(root: Path, release: dict[str, Any], identity: dict[st
         return None
 
 
-def read_component(path: Path, expected_hash: str) -> dict[str, np.ndarray]:
-    if sha256_file(path) != expected_hash:
-        raise ValueError(f'Component checksum mismatch: {path}')
-    with np.load(path, allow_pickle=False) as archive:
-        if not set(KEYS).issubset(archive.files):
-            raise ValueError(f'Missing coefficient arrays: {path}')
-        values = {key: archive[key] for key in KEYS}
-    if any(value.dtype != np.float32 or value.shape != (4, 400, 640) or not np.isfinite(value).all() for value in values.values()):
-        raise ValueError(f'Invalid float32 coefficients: {path}')
-    quantized = {key: value.astype(np.float16) for key, value in values.items()}
-    if any(not np.isfinite(value).all() for value in quantized.values()):
-        raise ValueError(f'Coefficient cannot be represented as finite float16: {path}')
-    return quantized
 
 
-def synthetic_bayer(values: dict[str, np.ndarray], calibration: dict[str, Any], light: float,
-                    ev: float, maximum: int = 65535) -> np.ndarray:
-    """Calibrated, unrectified Bayer response; AE meters this before display gamma."""
-    response = calibration['power_response']
-    q = np.float32(np.interp(light, response['commanded'], response['effective']))
-    a, f, c1, c2 = (values[key].astype(np.float32) for key in KEYS)
-    linear = (a + q * f + q * (1 - q) * c1 + q * (1 - q) * (2 * q - 1) * c2) * np.float32(2.0 ** ev)
-    site = np.clip(linear, 0, 1)
-    alpha = np.asarray([calibration['response']['bayer_alpha'][key] for key in ('R', 'G1', 'G2', 'B')], np.float32)
-    site = np.power(site, alpha[:, None, None])
-    mosaic = np.empty((site.shape[1] * 2, site.shape[2] * 2), np.float32)
-    mosaic[0::2, 0::2], mosaic[0::2, 1::2] = site[0], site[1]
-    mosaic[1::2, 0::2], mosaic[1::2, 1::2] = site[2], site[3]
-    return np.round(mosaic * maximum).astype(np.uint16)
 
 
-def render(values: dict[str, np.ndarray], calibration: dict[str, Any], light: float, ev: float) -> np.ndarray:
-    bayer = synthetic_bayer(values, calibration, light, ev)
-    # In OpenCV's Bayer aliases, RG2RGB yields BGR bytes for our R-at-(0,0)
-    # mosaic. Verify with the red-site regression test before changing this.
-    bgr = cv2.cvtColor(bayer, cv2.COLOR_BAYER_RG2RGB).astype(np.float32) / 65535.0
-    return np.round(np.power(np.clip(bgr, 0, 1), 1 / 2.2) * 255).astype(np.uint8)
 
 
-def stereo_maps(bag: Path, size: tuple[int, int]) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], np.ndarray, float]:
-    info = read_camera_info(bag, INFO_TOPICS)
-    maps = {}
-    projections = []
-    for side, topic in zip(SIDES, INFO_TOPICS):
-        camera, distortion, rectification, projection, source_size = camera_values(info[topic])
-        sx, sy = size[0] / source_size[0], size[1] / source_size[1]
-        if not math.isclose(sx, sy, abs_tol=1e-9):
-            raise ValueError(f'CLID output aspect ratio differs from {side} CameraInfo: {source_size} -> {size}')
-        camera[:2, :] *= sx
-        projection[:2, :] *= sx
-        maps[side] = cv2.initUndistortRectifyMap(camera, distortion, rectification, projection[:, :3], size, cv2.CV_16SC2)
-        projections.append(projection)
-    if not np.allclose(projections[0][:, :3], projections[1][:, :3], rtol=0, atol=1e-6):
-        raise ValueError('Stereo rectified projection matrices have different intrinsics')
-    baseline = -float(projections[1][0, 3] - projections[0][0, 3]) / float(projections[0][0, 0])
-    if not 0 < baseline < 5:
-        raise ValueError(f'Implausible stereo baseline: {baseline} m')
-    return maps, projections[0], baseline
 
 
 def valid_ae_trace(destination: Path, stamps: list[int], light: float) -> bool:
@@ -448,7 +401,7 @@ def prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str,
     dense = load_schedule(schedule, len(stamps)) if schedule is not None else None
     calibrations = {side: json.loads((artifacts / release['cameras'][side]['calibration']).read_text()) for side in SIDES}
     fingerprint = object_fingerprint({
-        'renderer_version': RENDER_VERSION, 'bag': str(bag),
+        'renderer_version': RENDER_VERSION, 'renderer_implementation': implementation_identity(), 'renderer_runtime': runtime_identity(), 'bag': str(bag),
         'coefficients_manifest': sha256_file(coefficients / 'stereo-manifest.json'),
         'base_metadata': sha256_file(base / 'extraction_metadata.json'),
         'calibrations': {side: sha256_file(artifacts / release['cameras'][side]['calibration']) for side in SIDES},
@@ -549,8 +502,7 @@ def prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str,
                 right_mean = float(np.mean(cv2.cvtColor(right_bayer, cv2.COLOR_BAYER_RG2GRAY)))
                 right_saturated = float(np.count_nonzero(right_bayer >= 4094) / right_bayer.size)
                 auto_rows[-1].extend([right_mean, right_saturated])
-            image = cv2.remap(render(packed, calibrations[side], setting['light'], setting['exposure_ev']),
-                              *maps[side], interpolation=cv2.INTER_LINEAR)
+            image = render_rectified(packed, calibrations[side], setting['light'], setting['exposure_ev'], maps[side])
             target = destination / relative
             temporary = target.with_name(f'{target.stem}.tmp.png')
             if not cv2.imwrite(str(temporary), image):
@@ -590,6 +542,7 @@ def prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str,
     write_calibration(destination / 'calibration.yaml', projection, baseline, float(metadata['fps']), (1280, 800))
     atomic_json(marker, {
         'schema_version': 1, 'status': 'complete', 'fingerprint': fingerprint,
+        'renderer_implementation': implementation_identity(), 'renderer_runtime': runtime_identity(),
         'source_bag': str(bag), 'base_sequence': str(base), 'coefficients': str(coefficients),
         'schedule_yaml': str(schedule) if schedule is not None else str(destination / 'schedule.yaml'),
         'ae50': None if ae_light is None else {
@@ -679,6 +632,7 @@ def main() -> None:
     parser.add_argument('action', choices=('check', 'status', 'prepare-coefficients', 'prepare', 'run', 'demo'))
     parser.add_argument('source', type=Path, help='Processed CLID sequence root with manifest.json and research-bag/*.mcap')
     parser.add_argument('--schedule-yaml', type=Path)
+    parser.add_argument('--oracle-pixel-receipt', type=Path, help='Verify selected oracle pixels before any SLAM')
     parser.add_argument('--ae', action='store_true', help='Use BorealHDR classical AE50 on CLID left Bayer feedback')
     parser.add_argument('--light', type=float, help='Fixed commanded light fraction [0,1] for --ae')
     parser.add_argument('--auto-light', action='store_true', help='Allocate AE50 brightness to exposure and light')
@@ -795,6 +749,9 @@ def main() -> None:
     prepared = prepare_variant(base, bag, coefficients, frames, artifacts, release, schedule, work,
                                ae_light=args.light, auto_policy=auto_policy)
     print(f'Prepared {len(rgb_pairs(prepared / "rgb.csv"))} exact stereo pairs', flush=True)
+    if args.oracle_pixel_receipt is not None:
+        verified = verify_selected_pixels(prepared, args.oracle_pixel_receipt)
+        print(f'Oracle pixel equality: {verified["verified_frames"]} frames verified', flush=True)
     if args.action in ('run', 'demo'):
         run_slam(prepared, args.slam, headless=args.action == 'run', output=work,
                  control_plot=args.control_plot or args.ae_plot)

@@ -272,7 +272,7 @@ class StereoPipelineTests(unittest.TestCase):
                  patch('Utilities.clid_stereo_pipeline.read_component', return_value={}), \
                  patch('Utilities.clid_stereo_pipeline.synthetic_bayer',
                        return_value=np.zeros((4, 4), np.uint16)), \
-                 patch('Utilities.clid_stereo_pipeline.render', side_effect=fake_render), \
+                 patch('Utilities.clid_renderer.render', side_effect=fake_render), \
                  patch('Utilities.clid_stereo_pipeline.cv2.remap', side_effect=lambda image, *_a, **_kw: image):
                 destination = prepare_variant(base, root / 'bag.mcap', coefficients, frames,
                                               artifacts, release, None, root / 'out', ae_light=0.1)
@@ -325,7 +325,7 @@ class StereoPipelineTests(unittest.TestCase):
                  patch('Utilities.clid_stereo_pipeline.read_component',
                        return_value={'dummy': np.zeros((4, 8, 8), np.float16)}), \
                  patch('Utilities.clid_stereo_pipeline.synthetic_bayer', side_effect=fake_bayer), \
-                 patch('Utilities.clid_stereo_pipeline.render', side_effect=fake_render), \
+                 patch('Utilities.clid_renderer.render', side_effect=fake_render), \
                  patch('Utilities.clid_stereo_pipeline.cv2.remap', side_effect=lambda image, *_a, **_kw: image):
                 destination = prepare_variant(base, root / 'bag.mcap', coefficients, frames,
                     artifacts, release, None, root / 'out', auto_policy=AutoLightPolicy())
@@ -356,7 +356,7 @@ class StereoPipelineTests(unittest.TestCase):
             def __init__(self, tx):
                 self.p = [900, 0, 960, tx, 0, 900, 600, 0, 0, 0, 1, 0]
         info = {'/cam_sync/cam0/camera_info': Info(0), '/cam_sync/cam1/camera_info': Info(-90)}
-        with patch('Utilities.clid_stereo_pipeline.read_camera_info', return_value=info):
+        with patch('Utilities.clid_renderer.read_camera_info', return_value=info):
             maps, projection, baseline = stereo_maps(Path('/ignored.mcap'), (1280, 800))
         self.assertEqual(set(maps), {'left', 'right'})
         self.assertAlmostEqual(float(projection[0, 0]), 600)
@@ -426,7 +426,7 @@ class StereoPipelineTests(unittest.TestCase):
                 return np.zeros((800, 1280, 3), np.uint8)
             with patch('Utilities.clid_stereo_pipeline.stereo_maps', return_value=(dummy_maps, projection, 0.1)), \
                  patch('Utilities.clid_stereo_pipeline.read_component', return_value={}), \
-                 patch('Utilities.clid_stereo_pipeline.render', side_effect=synthetic_render), \
+                 patch('Utilities.clid_renderer.render', side_effect=synthetic_render), \
                  patch('Utilities.clid_stereo_pipeline.cv2.remap', side_effect=lambda image, *_a, **_kw: image):
                 destination = prepare_variant(base, root / 'bag.mcap', coefficients, frames,
                                               artifacts, release, schedule, root / 'out')
