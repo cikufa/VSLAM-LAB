@@ -11,6 +11,17 @@ from Utilities.clid_renderer import verify_selected_pixels,implementation_identi
 
 
 class SelectedPixelTests(unittest.TestCase):
+    def test_different_blur_configuration_rejected_even_with_identical_pixels(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            identity=implementation_identity()
+            (root/'receipt.json').write_text(json.dumps({'implementation':identity,
+                'identity':{'blur':{'manifest_sha256':'oracle'}},'selected_left':[]}))
+            (root/'relight.json').write_text(json.dumps({'renderer_implementation':identity,
+                'blur':{'manifest_sha256':'other'}}))
+            with self.assertRaisesRegex(ValueError,'blur inputs/settings'):
+                verify_selected_pixels(root,root/'receipt.json')
+
     def test_exact_pixels_then_corruption_and_source_mismatch(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);image=np.zeros((800,1280,3),np.uint8)

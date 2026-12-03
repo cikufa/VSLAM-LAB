@@ -9,6 +9,7 @@ stage: the IllumiNet release refuses to resume or overwrite partial exports.
 from __future__ import annotations
 
 import argparse
+from hashlib import sha256
 import csv
 import json
 import math
@@ -47,6 +48,7 @@ from Utilities.clid_renderer import (  # noqa: E402
     read_component, synthetic_bayer, render, stereo_maps, render_rectified,
     implementation_identity, runtime_identity, verify_selected_pixels,
 )
+from Utilities.clid_renderer import CaptureRenderer, FlowBundle, blur_geometry, save_blur_diagnostics
 
 DEFAULT_ARTIFACTS = Path('/mnt/share/nas/eph/clid-hdr-releases/clid-hdr-v634-release-2')
 RELEASE_MANIFEST_SHA256 = 'e4629a19c5ff9370b56b6fed7f2fb23746860c1471f1597dadfff2b1dd927739'
@@ -390,7 +392,21 @@ def valid_auto_light_trace(destination: Path, stamps: list[int], policy: AutoLig
 
 def prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str, dict[int, dict[str, Any]]],
                     artifacts: Path, release: dict[str, Any], schedule: Path | None, output: Path,
-                    ae_light: float | None = None, auto_policy: AutoLightPolicy | None = None) -> Path:
+                    ae_light: float | None = None, auto_policy: AutoLightPolicy | None = None,
+                    blur_manifest: Path | None = None, blur_diagnostics: bool = False) -> Path:
+    """Serialize variant writers; publish a complete marker only after verification."""
+    import fcntl
+    output.mkdir(parents=True,exist_ok=True)
+    with (output/'.variant-render.lock').open('a+b') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        return _prepare_variant(base,bag,coefficients,frames,artifacts,release,schedule,output,
+                                ae_light,auto_policy,blur_manifest,blur_diagnostics)
+
+
+def _prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str, dict[int, dict[str, Any]]],
+                    artifacts: Path, release: dict[str, Any], schedule: Path | None, output: Path,
+                    ae_light: float | None = None, auto_policy: AutoLightPolicy | None = None,
+                    blur_manifest: Path | None = None, blur_diagnostics: bool = False) -> Path:
     stamps = [stamp for stamp in paired_timestamps(base / 'pairing.csv') if stamp in frames['left'] and stamp in frames['right']]
     if len(stamps) < 3:
         raise ValueError('Fewer than three exact preview/left-RAW/right-RAW timestamp matches')
@@ -400,8 +416,28 @@ def prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str,
         raise ValueError('AE50 light must be a finite fraction in [0, 1]')
     dense = load_schedule(schedule, len(stamps)) if schedule is not None else None
     calibrations = {side: json.loads((artifacts / release['cameras'][side]['calibration']).read_text()) for side in SIDES}
+    flow=FlowBundle(blur_manifest) if blur_manifest is not None else None
+    if blur_diagnostics and flow is None:raise ValueError('Blur diagnostics require --blur-manifest')
+    if flow is not None:
+        for side in SIDES:
+            flow.bind(coefficients/side,side,stamps)
+            if json.loads((coefficients/side/'manifest.json').read_text())['calibration']!=calibrations[side]:
+                raise ValueError('Release and exported coefficient calibrations differ')
+    implementation=implementation_identity()
+    maps,projection,baseline=stereo_maps(bag,(1280,800))
+    geometry={side:blur_geometry(bag,maps[side],side) for side in SIDES} if flow is not None else {}
+    policy_sources={name:sha256_file(Path(__file__).with_name(name)) for name in (
+        'clid_stereo_pipeline.py','clid_auto_light.py','borealhdr.py','boreal_ae_controllers.py','clid_relight.py')}
     fingerprint = object_fingerprint({
-        'renderer_version': RENDER_VERSION, 'renderer_implementation': implementation_identity(), 'renderer_runtime': runtime_identity(), 'bag': str(bag),
+        'renderer_version': RENDER_VERSION, 'renderer_implementation': implementation, 'renderer_runtime': runtime_identity(), 'bag': str(bag),
+        'blur':flow.identity if flow is not None else None,'blur_diagnostics':blur_diagnostics,
+        'policy_sources':policy_sources,
+        'base_files':{name:sha256_file(base/name) for name in ('pairing.csv','groundtruth.csv')},
+        'rectification_maps':{side:[None if value is None else {
+            'shape':list(value.shape),'dtype':str(value.dtype),'sha256':sha256(np.ascontiguousarray(value).tobytes()).hexdigest()}
+            for value in maps[side]] for side in SIDES},
+        'projection':projection.tolist(),'baseline_m':baseline,
+        'blur_geometry':{side:[v.tolist() for v in values[:-1]] for side,values in geometry.items()},
         'coefficients_manifest': sha256_file(coefficients / 'stereo-manifest.json'),
         'base_metadata': sha256_file(base / 'extraction_metadata.json'),
         'calibrations': {side: sha256_file(artifacts / release['cameras'][side]['calibration']) for side in SIDES},
@@ -421,7 +457,10 @@ def prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str,
         previous = json.loads(marker.read_text())
         if previous.get('status') == 'complete' and previous.get('fingerprint') == fingerprint:
             inventory = previous.get('image_bytes', {})
-            support = ('rgb.csv', 'calibration.yaml', 'groundtruth.csv', 'relight.csv')
+            checksums=previous.get('image_sha256',{})
+            diagnostic_files=previous.get('diagnostic_sha256',{})
+            metadata_hashes=previous.get('artifact_sha256',{})
+            support = ('rgb.csv', 'calibration.yaml', 'groundtruth.csv', 'relight.csv','schedule.yaml')
             if ae_light is not None:
                 support += ('schedule.yaml', 'ae_trace.csv')
             if auto_policy is not None:
@@ -429,6 +468,14 @@ def prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str,
             if all((destination / name).is_file() for name in support) and len(inventory) == 2 * len(stamps) and all(
                 (destination / path).is_file() and (destination / path).stat().st_size == size
                 for path, size in inventory.items()
+            ) and all(name in metadata_hashes for name in support) and all(
+                (destination/path).is_file() and sha256_file(destination/path)==checksum
+                for path,checksum in metadata_hashes.items()
+            ) and len(checksums)==2*len(stamps) and all(
+                sha256_file(destination/path)==checksum for path,checksum in checksums.items()
+            ) and (not blur_diagnostics or len(diagnostic_files)>=2*len(stamps)) and all(
+                (destination/path).is_file() and sha256_file(destination/path)==checksum
+                for path,checksum in diagnostic_files.items()
             ) and rgb_pairs(destination / 'rgb.csv') == stamps and (
                 ae_light is None or valid_ae_trace(destination, stamps, ae_light)
             ) and (
@@ -436,7 +483,6 @@ def prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str,
             ):
                 print(f'Relight: SKIP (verified) {destination}', flush=True)
                 return destination
-    maps, projection, baseline = stereo_maps(bag, (1280, 800))
     metadata = json.loads((base / 'extraction_metadata.json').read_text())
     for side in SIDES:
         (destination / ('rgb_0' if side == 'left' else 'rgb_1')).mkdir(parents=True, exist_ok=True)
@@ -445,6 +491,7 @@ def prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str,
     ae_rows = []
     auto_rows = []
     image_bytes = {}
+    image_sha256={};diagnostic_sha256={};diagnostic_entries={}
     exposure_ms = AE50_INITIAL_MS
     controller = AutoLightController(auto_policy) if auto_policy is not None else None
     interval_ns = int(np.median(np.diff(np.asarray(stamps, dtype=np.int64))))
@@ -460,32 +507,42 @@ def prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str,
         for side, relative in zip(SIDES, (row[1], row[3])):
             info = frames[side][stamp]
             packed = read_component(info['file'], info['sha256'])
+            capture=None
+            if flow is not None:
+                capture=CaptureRenderer(packed,calibrations[side],maps[side],
+                                        velocity=flow.velocity(side,stamp),geometry=geometry[side])
+                flow.verify_reference(side,stamp,capture.image(1.,0.))
+
+            def meter_bayer(light,ev,maximum=4095):
+                return capture.bayer(light,ev,maximum) if capture is not None else synthetic_bayer(
+                    packed,calibrations[side],light,ev,maximum=maximum)
             if side == 'left' and ae_light is not None:
-                bayer12 = synthetic_bayer(packed, calibrations['left'], ae_light,
-                                          setting['exposure_ev'], maximum=4095)
+                bayer12 = meter_bayer(ae_light,setting['exposure_ev'])
                 mean_dn, requested_ms = ae50_next_exposure(bayer12, exposure_ms)
                 next_ms = min(AE50_MAX_MS, max(AE50_MIN_MS, requested_ms))
                 clamp = 'min' if requested_ms < AE50_MIN_MS else 'max' if requested_ms > AE50_MAX_MS else 'none'
                 ae_rows.append([index, stamp, ae_light, setting['exposure_ev'], exposure_ms,
                                 mean_dn, mean_dn - AE50_TARGET, requested_ms, next_ms, clamp])
             if side == 'left' and controller is not None:
-                bayer12 = synthetic_bayer(packed, calibrations['left'], setting['light'],
-                                          setting['exposure_ev'], maximum=4095)
+                bayer12 = meter_bayer(setting['light'],setting['exposure_ev'])
                 mean_dn, requested_ms = ae50_next_exposure(bayer12, controller.exposure_ms)
                 sampled = {key: value[:, ::8, ::8] for key, value in packed.items()}
 
                 @lru_cache(maxsize=256)
                 def meter(light: float, ms: float) -> float:
-                    candidate = synthetic_bayer(sampled, calibrations['left'], light,
-                                                math.log2(ms / AE50_INITIAL_MS), maximum=4095)
+                    # With blur, render full calibrated CFA context before any
+                    # metering. Applying a native warp to sliced coefficients
+                    # would silently change the coordinate system.
+                    candidate = (meter_bayer(light,math.log2(ms/AE50_INITIAL_MS)) if capture is not None
+                                 else synthetic_bayer(sampled,calibrations['left'],light,
+                                                      math.log2(ms/AE50_INITIAL_MS),maximum=4095))
                     return float(np.mean(cv2.cvtColor(candidate, cv2.COLOR_BAYER_RG2GRAY)))
 
                 next_stamp = stamps[index + 1] if index + 1 < len(stamps) else stamp + interval_ns
                 decision = controller.step(requested_ms, next_stamp, meter)
 
                 def full_meter(light: float, ms: float) -> float:
-                    candidate = synthetic_bayer(packed, calibrations['left'], light,
-                                                math.log2(ms / AE50_INITIAL_MS), maximum=4095)
+                    candidate = meter_bayer(light,math.log2(ms/AE50_INITIAL_MS))
                     return float(np.mean(cv2.cvtColor(candidate, cv2.COLOR_BAYER_RG2GRAY)))
 
                 requested_full = full_meter(setting['light'], min(16.0, max(1.0, requested_ms)))
@@ -497,18 +554,25 @@ def prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str,
                                   decision['light_limit'], decision['exposure_limit'],
                                   predicted_full, predicted_full - requested_full])
             if side == 'right' and controller is not None:
-                right_bayer = synthetic_bayer(packed, calibrations['right'], setting['light'],
-                                              setting['exposure_ev'], maximum=4095)
+                right_bayer = meter_bayer(setting['light'],setting['exposure_ev'])
                 right_mean = float(np.mean(cv2.cvtColor(right_bayer, cv2.COLOR_BAYER_RG2GRAY)))
                 right_saturated = float(np.count_nonzero(right_bayer >= 4094) / right_bayer.size)
                 auto_rows[-1].extend([right_mean, right_saturated])
-            image = render_rectified(packed, calibrations[side], setting['light'], setting['exposure_ev'], maps[side])
+            image = (capture.image(setting['light'],setting['exposure_ev']) if capture is not None else
+                     render_rectified(packed,calibrations[side],setting['light'],setting['exposure_ev'],maps[side]))
             target = destination / relative
             temporary = target.with_name(f'{target.stem}.tmp.png')
             if not cv2.imwrite(str(temporary), image):
                 raise OSError(f'Could not write {temporary}')
             temporary.replace(target)
             image_bytes[relative] = target.stat().st_size
+            image_sha256[relative]=sha256_file(target)
+            if blur_diagnostics:
+                folder=destination/'diagnostics'/side
+                diagnostic_entries[f'{side}/{stamp}']=save_blur_diagnostics(folder,capture,setting['light'],
+                    setting['exposure_ev'],timestamp_ns=stamp,side=side)
+                for path in folder.glob(f'{stamp}*'):
+                    diagnostic_sha256[str(path.relative_to(destination))]=sha256_file(path)
         if ae_light is not None or controller is not None:
             dense.append(setting)
             if ae_light is not None:
@@ -540,11 +604,22 @@ def prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str,
                   'prediction_error_dn', 'right_mean_dn_12bit', 'right_saturated_fraction'], auto_rows)
     shutil.copy2(base / 'groundtruth.csv', destination / 'groundtruth.csv')
     write_calibration(destination / 'calibration.yaml', projection, baseline, float(metadata['fps']), (1280, 800))
+    (destination/'schedule.yaml').write_text(yaml.safe_dump({i:setting for i,setting in enumerate(dense)},sort_keys=False))
+    artifact_sha256={name:sha256_file(destination/name) for name in (
+        'rgb.csv','calibration.yaml','groundtruth.csv','relight.csv','schedule.yaml','ae_trace.csv','auto_light_trace.csv')
+        if (destination/name).is_file()}
+    if implementation_identity()!=implementation:raise ValueError('Renderer changed during variant generation')
     atomic_json(marker, {
         'schema_version': 1, 'status': 'complete', 'fingerprint': fingerprint,
-        'renderer_implementation': implementation_identity(), 'renderer_runtime': runtime_identity(),
+        'renderer_implementation': implementation, 'renderer_runtime': runtime_identity(),
+        'blur':flow.identity if flow is not None else None,
+        'blur_manifest':str(flow.path) if flow is not None else None,
+        'image_sha256':image_sha256,'diagnostic_sha256':diagnostic_sha256,
+        'artifact_sha256':artifact_sha256,'policy_sources':policy_sources,
+        'blur_diagnostics':diagnostic_entries,
         'source_bag': str(bag), 'base_sequence': str(base), 'coefficients': str(coefficients),
-        'schedule_yaml': str(schedule) if schedule is not None else str(destination / 'schedule.yaml'),
+        'schedule_yaml':str(destination/'schedule.yaml'),
+        'input_schedule_yaml':str(schedule) if schedule is not None else None,
         'ae50': None if ae_light is None else {
             'source': AE50_SOURCE, 'light_commanded': ae_light, 'initial_exposure_ms': AE50_INITIAL_MS,
             'min_exposure_ms': AE50_MIN_MS, 'max_exposure_ms': AE50_MAX_MS,
@@ -558,7 +633,8 @@ def prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str,
             'light_rate_hz': auto_policy.rate_hz, 'light_max_step': auto_policy.max_step,
             'preferred_exposure_ms': auto_policy.preferred_ms,
             'trace': 'auto_light_trace.csv', 'feedback': 'left synthetic BayerRG12; frame n controls n+1',
-            'search': '8x subsampled Bayer candidate grid; full-resolution prediction logged',
+            'search': ('full Bayer candidate metering with shared blur' if flow is not None else
+                       '8x subsampled Bayer candidate grid; full-resolution prediction logged'),
         },
         'resolution': [1280, 800], 'image_bytes': image_bytes,
         'display': 'camera-specific Bayer response, demosaic, gamma 2.2; no independent display exposure',
@@ -633,6 +709,8 @@ def main() -> None:
     parser.add_argument('source', type=Path, help='Processed CLID sequence root with manifest.json and research-bag/*.mcap')
     parser.add_argument('--schedule-yaml', type=Path)
     parser.add_argument('--oracle-pixel-receipt', type=Path, help='Verify selected oracle pixels before any SLAM')
+    parser.add_argument('--blur-manifest',type=Path,help='Verified stereo flow bundle; enable shared incremental blur')
+    parser.add_argument('--blur-diagnostics',action='store_true',help='Save flow/smear/applied-difference NPZs and heatmaps')
     parser.add_argument('--ae', action='store_true', help='Use BorealHDR classical AE50 on CLID left Bayer feedback')
     parser.add_argument('--light', type=float, help='Fixed commanded light fraction [0,1] for --ae')
     parser.add_argument('--auto-light', action='store_true', help='Allocate AE50 brightness to exposure and light')
@@ -650,6 +728,9 @@ def main() -> None:
                         help='Show live commanded light and exposure ms during demo')
     parser.add_argument('--ae-plot', action='store_true', help='Alias for --control-plot in demo')
     args = parser.parse_args()
+    if args.blur_diagnostics and args.blur_manifest is None:parser.error('--blur-diagnostics requires --blur-manifest')
+    if args.blur_manifest is not None and args.action not in ('prepare','run','demo'):
+        parser.error('--blur-manifest applies to prepare/run/demo only')
     if (args.control_plot or args.ae_plot) and args.action != 'demo':
         parser.error('--control-plot/--ae-plot requires demo')
     if args.action == 'prepare-coefficients' and args.schedule_yaml is not None:
@@ -747,7 +828,9 @@ def main() -> None:
     else:
         print(f'RAW/odometry index: SKIP (verified) {len(base_stamps)} pairs', flush=True)
     prepared = prepare_variant(base, bag, coefficients, frames, artifacts, release, schedule, work,
-                               ae_light=args.light, auto_policy=auto_policy)
+                               ae_light=args.light, auto_policy=auto_policy,
+                               **({'blur_manifest':args.blur_manifest,'blur_diagnostics':args.blur_diagnostics}
+                                  if args.blur_manifest is not None else {}))
     print(f'Prepared {len(rgb_pairs(prepared / "rgb.csv"))} exact stereo pairs', flush=True)
     if args.oracle_pixel_receipt is not None:
         verified = verify_selected_pixels(prepared, args.oracle_pixel_receipt)
