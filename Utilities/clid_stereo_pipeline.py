@@ -725,9 +725,9 @@ def main() -> None:
     parser.add_argument('--illuminet', type=Path, help='Optional development checkout override')
     parser.add_argument('--illuminet-python', type=Path, help='Python for --illuminet override')
     parser.add_argument('--artifacts', type=Path, default=DEFAULT_ARTIFACTS)
-    parser.add_argument('--slam', default='orbslam3')
-    parser.add_argument('--mode', choices=('stereo', 'mono'), default='stereo',
-                        help='SLAM input mode; mono uses only the prepared left camera')
+    parser.add_argument('--slam', choices=('orbslam3', 'pycuvslam', 'droidslam'), default='orbslam3')
+    parser.add_argument('--mode', choices=('stereo',), default='stereo',
+                        help='SLAM input mode; this CLID workflow uses stereo')
     parser.add_argument('--control-plot', action='store_true',
                         help='Show live commanded light and exposure ms during demo')
     parser.add_argument('--ae-plot', action='store_true', help='Alias for --control-plot in demo')
