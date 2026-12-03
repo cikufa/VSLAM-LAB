@@ -275,7 +275,7 @@ isort = "*"
 ########################################################################################################################
 # droidslam
 [feature.droidslam]
-channels = ["https://prefix.dev/conda-forge", "fontan"]
+channels = ["fontan", "https://prefix.dev/conda-forge"]
 platforms = ["linux-64-cuda"]
 
 [feature.droidslam.tasks]
@@ -283,6 +283,7 @@ git-clone = 'git clone https://huggingface.co/vslamlab/droidslam-vslamlab Baseli
 execute-mono = 'vslamlab_droidslam_mono'
 execute-rgbd = 'vslamlab_droidslam_rgbd'
 execute-stereo = 'vslamlab_droidslam_stereo'
+prepare-stereo = 'python scripts/prepare_droid_stereo.py'
 setup-blackwell = "python Utilities/setup_droid_blackwell.py"
 
 [feature.droidslam.dependencies]
@@ -380,7 +381,7 @@ pangolin = "*"
 ########################################################################################################################
 # anyfeature
 [feature.anyfeature]
-channels = ["fontan", "https://prefix.dev/conda-forge"]
+channels = ["https://prefix.dev/conda-forge", "fontan"]
 platforms = ["linux-64"]
 
 [feature.anyfeature.tasks]

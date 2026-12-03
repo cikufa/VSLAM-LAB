@@ -670,17 +670,17 @@ def launch_control_plot(prepared: Path) -> subprocess.Popen[str]:
 
 
 def run_slam(prepared: Path, slam: str, headless: bool, output: Path,
-             control_plot: bool = False) -> Path:
+             control_plot: bool = False, mode: str = 'stereo') -> Path:
     from Baselines.get_baseline import get_baseline, list_available_baselines
     from Run.single_sequence import evaluate_single_trajectory, run_single_baseline
-    if slam not in list_available_baselines() or 'stereo' not in get_baseline(slam).modes:
-        raise ValueError(f'{slam} is not an available stereo SLAM baseline')
-    result = output / 'results' / f'{datetime.now(timezone.utc):%Y%m%d_%H%M%S_%f}_{slam}_stereo'
+    if slam not in list_available_baselines() or mode not in get_baseline(slam).modes:
+        raise ValueError(f'{slam} is not an available {mode} SLAM baseline')
+    result = output / 'results' / f'{datetime.now(timezone.utc):%Y%m%d_%H%M%S_%f}_{slam}_{mode}'
     result.mkdir(parents=True)
     config = result / 'config.yaml'
     config.write_text(yaml.safe_dump({
         'DATASET': {'base_path': str(prepared.parent), 'name': prepared.name, 'baseline': slam,
-                    'dataset': 'lightning', 'sensor_type': 'stereo', 'groundtruth_format': 'kitti',
+                    'dataset': 'lightning', 'sensor_type': mode, 'groundtruth_format': 'kitti',
                     'output_dir': str(result)},
         'EVALUATION': {'max_time_difference_s': 0.02, 'fast_lio': {'enabled': False}},
     }, sort_keys=False))
@@ -700,7 +700,7 @@ def run_slam(prepared: Path, slam: str, headless: bool, output: Path,
                 plotter.wait()
     temporal = temporal_completion(trajectory, prepared / 'groundtruth.csv')
     atomic_json(result / 'clid_run.json', {'prepared': str(prepared), 'trajectory': str(trajectory),
-                                           'temporal': temporal, 'slam': slam, 'mode': 'stereo'})
+                                           'temporal': temporal, 'slam': slam, 'mode': mode})
     print(f'SLAM results: {result}', flush=True)
     return result
 
@@ -726,6 +726,8 @@ def main() -> None:
     parser.add_argument('--illuminet-python', type=Path, help='Python for --illuminet override')
     parser.add_argument('--artifacts', type=Path, default=DEFAULT_ARTIFACTS)
     parser.add_argument('--slam', default='orbslam3')
+    parser.add_argument('--mode', choices=('stereo', 'mono'), default='stereo',
+                        help='SLAM input mode; mono uses only the prepared left camera')
     parser.add_argument('--control-plot', action='store_true',
                         help='Show live commanded light and exposure ms during demo')
     parser.add_argument('--ae-plot', action='store_true', help='Alias for --control-plot in demo')
@@ -839,7 +841,7 @@ def main() -> None:
         print(f'Oracle pixel equality: {verified["verified_frames"]} frames verified', flush=True)
     if args.action in ('run', 'demo'):
         run_slam(prepared, args.slam, headless=args.action == 'run', output=work,
-                 control_plot=args.control_plot or args.ae_plot)
+                 control_plot=args.control_plot or args.ae_plot, mode=args.mode)
 
 
 if __name__ == '__main__':
