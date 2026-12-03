@@ -275,7 +275,7 @@ isort = "*"
 ########################################################################################################################
 # droidslam
 [feature.droidslam]
-channels = ["https://prefix.dev/conda-forge", "fontan"]
+channels = ["fontan", "https://prefix.dev/conda-forge"]
 platforms = ["linux-64-cuda"]
 
 [feature.droidslam.tasks]
@@ -380,7 +380,7 @@ pangolin = "*"
 ########################################################################################################################
 # anyfeature
 [feature.anyfeature]
-channels = ["fontan", "https://prefix.dev/conda-forge"]
+channels = ["https://prefix.dev/conda-forge", "fontan"]
 platforms = ["linux-64"]
 
 [feature.anyfeature.tasks]
@@ -471,7 +471,7 @@ channels = ["https://prefix.dev/conda-forge"]
 platforms = ["linux-64-cuda"]
 
 [feature.pycuvslam.tasks]
-git-clone = './git-clone.sh VSLAM-LAB PyCuVSLAM-VSLAM-LAB PyCuVSLAM'
+git-clone = './git-clone.sh VSLAM-LAB PyCuVSLAM-VSLAM-LAB PyCuVSLAM && git -C Baselines/PyCuVSLAM lfs install --local && git -C Baselines/PyCuVSLAM checkout --detach f3dd5a8faffabfdcd8143caa3592b8a907e03ac4 && git -C Baselines/PyCuVSLAM apply ../../patches/pycuvslam-headless.patch'
 install = { cmd = "git lfs install --local && git lfs pull --include='bin/x86_64/cuvslam/*.so' && pip install -e bin/x86_64", cwd = "Baselines/PyCuVSLAM" }
 execute-mono = { cmd = 'export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH && python vslamlab_pycuvslam_mono.py',  cwd = 'Baselines/PyCuVSLAM' }
 execute-rgbd = { cmd = 'export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH && python vslamlab_pycuvslam_rgbd.py',  cwd = 'Baselines/PyCuVSLAM' }

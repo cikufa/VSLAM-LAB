@@ -1,0 +1,26 @@
+diff --git a/vslamlab_pycuvslam_rgbd.py b/vslamlab_pycuvslam_rgbd.py
+index a2d7751..f867c93 100644
+--- a/vslamlab_pycuvslam_rgbd.py
++++ b/vslamlab_pycuvslam_rgbd.py
+@@ -92,7 +92,7 @@ def main():
+     timestamps = df[f'ts_{cam_name} (ns)'].to_list()
+ 
+     # Setup rerun visualizer
+-    rr.init('vslamlab_dataset', strict=True, spawn=True)
++    rr.init('vslamlab_dataset', strict=True, spawn=bool(int(args.verbose)))
+ 
+     # Setup coordinate basis for root
+     # cuvslam uses right-hand system with X-right, Y-down, Z-forward
+diff --git a/vslamlab_pycuvslam_stereo.py b/vslamlab_pycuvslam_stereo.py
+index ef519cb..9eb4873 100644
+--- a/vslamlab_pycuvslam_stereo.py
++++ b/vslamlab_pycuvslam_stereo.py
+@@ -99,7 +99,7 @@ def main():
+     timestamps = df[f'ts_{cam_l_name} (ns)'].to_list()
+ 
+     # Setup rerun visualizer
+-    rr.init('vslamlab_dataset', strict=True, spawn=True)
++    rr.init('vslamlab_dataset', strict=True, spawn=bool(int(args.verbose)))
+ 
+     # Setup coordinate basis for root
+     # cuvslam uses right-hand system with X-right, Y-down, Z-forward
