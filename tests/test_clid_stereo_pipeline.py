@@ -22,6 +22,20 @@ from Utilities.clid_auto_light import AutoLightPolicy
 
 
 class StereoPipelineTests(unittest.TestCase):
+    def test_explicit_inference_preserves_virtualenv_launcher_and_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            base=root/'base/python';base.parent.mkdir();base.write_bytes(b'python')
+            python=root/'venv/bin/python';python.parent.mkdir(parents=True);python.symlink_to(base)
+            illuminet=root/'illuminet';(illuminet/'scripts').mkdir(parents=True)
+            (illuminet/'scripts/infer_clid_hdr_release.py').write_text('')
+            with patch('Utilities.clid_stereo_pipeline.shutil.which',return_value='/test/ffmpeg'):
+                command,cwd,environment=inference_command(root/'release',root/'source',root/'coefficients',
+                    root/'review',illuminet,python)
+            self.assertEqual(command[0],str(python))
+            self.assertNotEqual(command[0],str(python.resolve()))
+            self.assertEqual(environment['PATH'].split(':')[0],str(python.parent))
+
     def test_ae_cli_rejects_missing_light_conflicting_schedule_and_invalid_light(self):
         invalid = [
             ['--ae'], ['--light', '0.1'],

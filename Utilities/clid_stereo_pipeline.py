@@ -81,7 +81,9 @@ def inference_command(artifacts: Path, source: Path, coefficients: Path, review:
                  '--coefficients-output', str(coefficients), '--output', str(review)]
     if illuminet is not None and python is not None:
         illuminet = illuminet.expanduser().resolve()
-        python = python.expanduser().resolve()
+        # Preserve the venv launcher location: dereferencing bin/python can
+        # bypass pyvenv.cfg and also drop its ffmpeg from the inference PATH.
+        python = Path(os.path.abspath(python.expanduser()))
         if not python.is_file() or not (illuminet / 'scripts/infer_clid_hdr_release.py').is_file():
             raise FileNotFoundError('Explicit IllumiNet checkout or Python runtime is missing')
         environment = os.environ.copy()
