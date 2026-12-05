@@ -25,6 +25,7 @@ scripts = ["scripts/activate_shared_storage.sh"]
 [environments]
 vslamlab = { features = ["vslamlab", "development"] }
 clid-infer = { features = ["clid-infer"], no-default-feature = true }
+clid-nighthawk = { features = ["clid-nighthawk"], no-default-feature = true }
 cuda126 = { features = ["cuda126"], solve-group = "cuda126" }
 py10 = { features = ["py10"], solve-group = "py10" }
 py11 = { features = ["py11"], solve-group = "py11" }
@@ -81,6 +82,21 @@ torch = { version = "==2.7.1+cu128", index = "https://download.pytorch.org/whl/c
 mcap = ">=1.2,<2"
 mcap-ros2-support = ">=0.5,<1"
 illuminet-clid-hdr = { git = "https://github.com/yashturkar/IllumiNet.git", rev = "c78d602923b1fe3fd1386fe8da716d96d41d6ab2" }
+
+# Isolated NightHawk scorer/GP. The native vslamlab environment still owns rendering.
+[feature.clid-nighthawk]
+platforms = ["linux-64-cuda128"]
+
+[feature.clid-nighthawk.dependencies]
+python = "3.13.*"
+numpy = ">=2,<3"
+pillow = ">=10,<13"
+py-opencv = "*"
+scikit-learn = "=1.6.1"
+scikit-optimize = "=0.10.2"
+
+[feature.clid-nighthawk.pypi-dependencies]
+torch = { version = "==2.7.1+cu128", index = "https://download.pytorch.org/whl/cu128" }
 
 # VSLAM-LAB main pipeline
 [feature.vslamlab]

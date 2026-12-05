@@ -40,6 +40,7 @@ from Utilities.borealhdr import (  # noqa: E402
     AE50_GAIN, AE50_SOURCE, AE50_TARGET, AE50_THRESHOLD, ae50_next_exposure,
 )
 from Utilities.clid_auto_light import AutoLightController, AutoLightPolicy  # noqa: E402
+from Utilities.clid_nighthawk import NightHawkController, NightHawkPolicy, NightHawkWorker, load_trace as load_nighthawk_trace
 from Utilities.extract_lightning_mcap import (  # noqa: E402
     camera_values, read_camera_info, timestamp_ns, write_calibration, write_csv,
 )
@@ -392,28 +393,43 @@ def valid_auto_light_trace(destination: Path, stamps: list[int], policy: AutoLig
         return False
 
 
+def valid_nighthawk_trace(destination,stamps):
+    try:load_nighthawk_trace(destination,stamps);return True
+    except (OSError,ValueError,KeyError,TypeError):return False
+
+
+def verify_variant_sources(policy_sources,implementation,nighthawk=None):
+    """Recheck frozen inputs before accepting a cache OR publishing new images."""
+    if nighthawk is not None:nighthawk.verify()
+    if any(sha256_file(Path(__file__).with_name(name))!=value for name,value in policy_sources.items()):
+        raise ValueError('Control policy code changed during variant preparation')
+    if implementation_identity()!=implementation:raise ValueError('Renderer changed during variant preparation')
+
+
 def prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str, dict[int, dict[str, Any]]],
                     artifacts: Path, release: dict[str, Any], schedule: Path | None, output: Path,
                     ae_light: float | None = None, auto_policy: AutoLightPolicy | None = None,
-                    blur_manifest: Path | None = None, blur_diagnostics: bool = False) -> Path:
+                    blur_manifest: Path | None = None, blur_diagnostics: bool = False,
+                    nighthawk: NightHawkWorker | None = None) -> Path:
     """Serialize variant writers; publish a complete marker only after verification."""
     import fcntl
     output.mkdir(parents=True,exist_ok=True)
     with (output/'.variant-render.lock').open('a+b') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         return _prepare_variant(base,bag,coefficients,frames,artifacts,release,schedule,output,
-                                ae_light,auto_policy,blur_manifest,blur_diagnostics)
+                                ae_light,auto_policy,blur_manifest,blur_diagnostics,nighthawk)
 
 
 def _prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str, dict[int, dict[str, Any]]],
                     artifacts: Path, release: dict[str, Any], schedule: Path | None, output: Path,
                     ae_light: float | None = None, auto_policy: AutoLightPolicy | None = None,
-                    blur_manifest: Path | None = None, blur_diagnostics: bool = False) -> Path:
+                    blur_manifest: Path | None = None, blur_diagnostics: bool = False,
+                    nighthawk: NightHawkWorker | None = None) -> Path:
     stamps = [stamp for stamp in paired_timestamps(base / 'pairing.csv') if stamp in frames['left'] and stamp in frames['right']]
     if len(stamps) < 3:
         raise ValueError('Fewer than three exact preview/left-RAW/right-RAW timestamp matches')
-    if sum(value is not None for value in (schedule, ae_light, auto_policy)) != 1:
-        raise ValueError('Choose exactly one of schedule YAML, AE50 fixed light, or AE50 auto-light')
+    if sum(value is not None for value in (schedule, ae_light, auto_policy, nighthawk)) != 1:
+        raise ValueError('Choose exactly one of schedule YAML, AE50 fixed light, AE50 auto-light, or NightHawk')
     if ae_light is not None and (not math.isfinite(ae_light) or not 0 <= ae_light <= 1):
         raise ValueError('AE50 light must be a finite fraction in [0, 1]')
     dense = load_schedule(schedule, len(stamps)) if schedule is not None else None
@@ -430,6 +446,8 @@ def _prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str
     geometry={side:blur_geometry(bag,maps[side],side) for side in SIDES} if flow is not None else {}
     policy_sources={name:sha256_file(Path(__file__).with_name(name)) for name in (
         'clid_stereo_pipeline.py','clid_auto_light.py','borealhdr.py','boreal_ae_controllers.py','clid_relight.py')}
+    if nighthawk is not None:
+        policy_sources.update({name:sha256_file(Path(__file__).with_name(name)) for name in ('clid_nighthawk.py','clid_nighthawk_worker.py')})
     fingerprint = object_fingerprint({
         'renderer_version': RENDER_VERSION, 'renderer_implementation': implementation, 'renderer_runtime': runtime_identity(), 'bag': str(bag),
         'blur':flow.identity if flow is not None else None,'blur_diagnostics':blur_diagnostics,
@@ -443,7 +461,7 @@ def _prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str
         'coefficients_manifest': sha256_file(coefficients / 'stereo-manifest.json'),
         'base_metadata': sha256_file(base / 'extraction_metadata.json'),
         'calibrations': {side: sha256_file(artifacts / release['cameras'][side]['calibration']) for side in SIDES},
-        'policy': {'schedule': dense} if dense is not None else {
+        'policy': {'nighthawk':nighthawk.identity} if nighthawk is not None else {'schedule': dense} if dense is not None else {
             'ae50_source': AE50_SOURCE, 'feedback_version': AE50_FEEDBACK_VERSION,
             'light': ae_light, 'initial_ms': AE50_INITIAL_MS,
             'min_ms': AE50_MIN_MS, 'max_ms': AE50_MAX_MS,
@@ -467,6 +485,8 @@ def _prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str
                 support += ('schedule.yaml', 'ae_trace.csv')
             if auto_policy is not None:
                 support += ('schedule.yaml', 'auto_light_trace.csv')
+            if nighthawk is not None:
+                support += ('nighthawk_trace.jsonl',)
             if all((destination / name).is_file() for name in support) and len(inventory) == 2 * len(stamps) and all(
                 (destination / path).is_file() and (destination / path).stat().st_size == size
                 for path, size in inventory.items()
@@ -482,9 +502,11 @@ def _prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str
                 ae_light is None or valid_ae_trace(destination, stamps, ae_light)
             ) and (
                 auto_policy is None or valid_auto_light_trace(destination, stamps, auto_policy)
-            ):
+            ) and (nighthawk is None or valid_nighthawk_trace(destination,stamps)):
+                verify_variant_sources(policy_sources,implementation,nighthawk)
                 print(f'Relight: SKIP (verified) {destination}', flush=True)
                 return destination
+    marker.unlink(missing_ok=True) # A rebuild/interruption must not retain an old complete marker.
     metadata = json.loads((base / 'extraction_metadata.json').read_text())
     for side in SIDES:
         (destination / ('rgb_0' if side == 'left' else 'rgb_1')).mkdir(parents=True, exist_ok=True)
@@ -494,13 +516,16 @@ def _prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str
     auto_rows = []
     image_bytes = {}
     image_sha256={};diagnostic_sha256={};diagnostic_entries={}
+    nh_controller=NightHawkController(nighthawk.policy,nighthawk) if nighthawk is not None else None
+    nh_rows=[]
+    if nighthawk is not None:(destination/'nighthawk_trace.jsonl').write_text('')
     exposure_ms = AE50_INITIAL_MS
     controller = AutoLightController(auto_policy) if auto_policy is not None else None
     interval_ns = int(np.median(np.diff(np.asarray(stamps, dtype=np.int64))))
     if dense is None:
         dense = []
     for index, stamp in enumerate(stamps):
-        setting = dense[index] if ae_light is None and controller is None else {
+        setting = nh_controller.controls(stamp) if nh_controller is not None else dense[index] if ae_light is None and controller is None else {
             'light': controller.light if controller is not None else ae_light,
             'exposure_ev': math.log2((controller.exposure_ms if controller is not None else exposure_ms)
                                      / AE50_INITIAL_MS),
@@ -562,6 +587,12 @@ def _prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str
                 auto_rows[-1].extend([right_mean, right_saturated])
             image = (capture.image(setting['light'],setting['exposure_ev']) if capture is not None else
                      render_rectified(packed,calibrations[side],setting['light'],setting['exposure_ev'],maps[side]))
+            if side=='left' and nh_controller is not None:
+                stats=nighthawk.score(image)
+                entry=nh_controller.observe(index,stamp,stats);nh_rows.append(entry)
+                with (destination/'nighthawk_trace.jsonl').open('a') as stream:
+                    stream.write(json.dumps(entry,allow_nan=False)+'\n');stream.flush()
+                print(f"NightHawk {index+1}/{len(stamps)} {entry['phase']} U={entry['utility']:.6g} best={entry['held_optimal_utility']} {entry['event']}",flush=True)
             target = destination / relative
             temporary = target.with_name(f'{target.stem}.tmp.png')
             if not cv2.imwrite(str(temporary), image):
@@ -575,7 +606,7 @@ def _prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str
                     setting['exposure_ev'],timestamp_ns=stamp,side=side)
                 for path in folder.glob(f'{stamp}*'):
                     diagnostic_sha256[str(path.relative_to(destination))]=sha256_file(path)
-        if ae_light is not None or controller is not None:
+        if ae_light is not None or controller is not None or nh_controller is not None:
             dense.append(setting)
             if ae_light is not None:
                 exposure_ms = next_ms
@@ -607,10 +638,11 @@ def _prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str
     shutil.copy2(base / 'groundtruth.csv', destination / 'groundtruth.csv')
     write_calibration(destination / 'calibration.yaml', projection, baseline, float(metadata['fps']), (1280, 800))
     (destination/'schedule.yaml').write_text(yaml.safe_dump({i:setting for i,setting in enumerate(dense)},sort_keys=False))
+    if nighthawk is not None:load_nighthawk_trace(destination,stamps)
     artifact_sha256={name:sha256_file(destination/name) for name in (
-        'rgb.csv','calibration.yaml','groundtruth.csv','relight.csv','schedule.yaml','ae_trace.csv','auto_light_trace.csv')
+        'rgb.csv','calibration.yaml','groundtruth.csv','relight.csv','schedule.yaml','ae_trace.csv','auto_light_trace.csv','nighthawk_trace.jsonl')
         if (destination/name).is_file()}
-    if implementation_identity()!=implementation:raise ValueError('Renderer changed during variant generation')
+    verify_variant_sources(policy_sources,implementation,nighthawk)
     atomic_json(marker, {
         'schema_version': 1, 'status': 'complete', 'fingerprint': fingerprint,
         'renderer_implementation': implementation, 'renderer_runtime': runtime_identity(),
@@ -638,6 +670,9 @@ def _prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str
             'search': ('full Bayer candidate metering with shared blur' if flow is not None else
                        '8x subsampled Bayer candidate grid; full-resolution prediction logged'),
         },
+        'nighthawk':None if nighthawk is None else {'identity':nighthawk.identity,'trace':'nighthawk_trace.jsonl',
+            'feedback':'native rectified left BGR8; sequential timestamped probes; applied controls identical stereo',
+            'final_state':nh_controller.finish(),'moving_scene_replay':True},
         'resolution': [1280, 800], 'image_bytes': image_bytes,
         'display': 'camera-specific Bayer response, demosaic, gamma 2.2; no independent display exposure',
         'component_storage': 'IllumiNet float32 loaded and quantized to float16 before synthesis',
@@ -650,6 +685,20 @@ def _prepare_variant(base: Path, bag: Path, coefficients: Path, frames: dict[str
 
 def launch_control_plot(prepared: Path) -> subprocess.Popen[str]:
     """Start the file-open plot before SLAM can read the first frame."""
+    metadata=json.loads((prepared/'relight.json').read_text()) if (prepared/'relight.json').is_file() else {}
+    if metadata.get('nighthawk'):
+        process=subprocess.Popen([sys.executable,str(Path(__file__).with_name('clid_nighthawk_plot.py')),str(prepared)],
+                                 stdout=subprocess.PIPE,text=True)
+        try:
+            ready,_,_=select.select([process.stdout],[],[],15)
+            line=process.stdout.readline().strip() if ready else ''
+            if not line.startswith('READY http'):raise RuntimeError('NightHawk web plot did not start')
+        except BaseException:
+            if process.poll() is None:process.terminate();process.wait(timeout=3)
+            raise
+        process.stdout.close()
+        print('NightHawk live controls / utility / BO: '+line.removeprefix('READY '),flush=True)
+        return process
     if not os.environ.get('DISPLAY'):
         raise RuntimeError('Live control plot requires an X display; use demo with DISPLAY set')
     script = Path(__file__).with_name('clid_control_plot.py')
@@ -713,6 +762,12 @@ def main() -> None:
     parser.add_argument('--oracle-pixel-receipt', type=Path, help='Verify selected oracle pixels before any SLAM')
     parser.add_argument('--blur-manifest',type=Path,help='Verified stereo flow bundle; enable shared incremental blur')
     parser.add_argument('--blur-diagnostics',action='store_true',help='Save flow/smear/applied-difference NPZs and heatmaps')
+    parser.add_argument('--nighthawk',action='store_true',help='Event-triggered R2D2/GP light and exposure control')
+    parser.add_argument('--nighthawk-config',type=Path,help='NightHawk policy YAML; defaults match published params')
+    parser.add_argument('--nighthawk-python',type=Path,help='Isolated scorer Python; default .pixi/envs/clid-nighthawk/bin/python')
+    parser.add_argument('--nighthawk-r2d2-root',type=Path,help='R2D2 checkout; or R2D2_ROOT')
+    parser.add_argument('--nighthawk-checkpoint',type=Path,help='Default faster2d2_WASF_N16.pt under R2D2 checkout')
+    parser.add_argument('--nighthawk-device',default='auto',help='auto, cpu, or cuda:0 in isolated scorer')
     parser.add_argument('--ae', action='store_true', help='Use BorealHDR classical AE50 on CLID left Bayer feedback')
     parser.add_argument('--light', type=float, help='Fixed commanded light fraction [0,1] for --ae')
     parser.add_argument('--auto-light', action='store_true', help='Allocate AE50 brightness to exposure and light')
@@ -730,6 +785,22 @@ def main() -> None:
                         help='Show live commanded light and exposure ms during demo')
     parser.add_argument('--ae-plot', action='store_true', help='Alias for --control-plot in demo')
     args = parser.parse_args()
+    nh_options=(args.nighthawk_config,args.nighthawk_python,args.nighthawk_r2d2_root,args.nighthawk_checkpoint)
+    if not args.nighthawk and (any(v is not None for v in nh_options) or args.nighthawk_device!='auto'):
+        parser.error('NightHawk options require --nighthawk')
+    if args.nighthawk and (args.action not in ('prepare','run','demo') or args.ae or args.auto_light or args.light is not None or args.schedule_yaml is not None):
+        parser.error('--nighthawk is exclusive with schedule/AE and applies to prepare/run/demo')
+    nh_policy=None
+    if args.nighthawk:
+        try:
+            fields=yaml.safe_load(args.nighthawk_config.read_text()) if args.nighthawk_config else {}
+            if not isinstance(fields,dict):raise ValueError('NightHawk config must be a mapping')
+            nh_policy=NightHawkPolicy(**fields)
+            nh_root=(args.nighthawk_r2d2_root or Path(os.environ.get('R2D2_ROOT',str(REPO.parent/'r2d2')))).resolve(strict=True)
+            nh_checkpoint=(args.nighthawk_checkpoint or nh_root/'models/faster2d2_WASF_N16.pt').resolve(strict=True)
+            nh_python=args.nighthawk_python or REPO/'.pixi/envs/clid-nighthawk/bin/python'
+            if not nh_python.is_file():raise ValueError('Install scorer first: pixi install -e clid-nighthawk')
+        except (OSError,TypeError,ValueError) as error:parser.error(str(error))
     if args.blur_diagnostics and args.blur_manifest is None:parser.error('--blur-diagnostics requires --blur-manifest')
     if args.blur_manifest is not None and args.action not in ('prepare','run','demo'):
         parser.error('--blur-manifest applies to prepare/run/demo only')
@@ -763,6 +834,9 @@ def main() -> None:
         parser.error(str(error))
     if args.local_root is None:
         parser.error('choose --local-root on a local disk, or set VSLAM_LOCAL_ROOT')
+    if args.nighthawk:
+        from Utilities.clid_slam_guard import ensure_supervised
+        ensure_supervised([sys.executable,str(Path(__file__).resolve()),*sys.argv[1:]])
     if (args.illuminet is None) != (args.illuminet_python is None):
         parser.error('--illuminet and --illuminet-python must be used together')
     source = args.source.expanduser().resolve()
@@ -795,7 +869,7 @@ def main() -> None:
         return
     schedule = None
     if args.action != 'prepare-coefficients':
-        if not args.ae:
+        if not args.ae and not args.nighthawk:
             if args.schedule_yaml is None:
                 parser.error('--schedule-yaml or --ae --light is required for prepare/run/demo')
             schedule = args.schedule_yaml.expanduser().resolve()
@@ -829,10 +903,15 @@ def main() -> None:
             raise RuntimeError('RAW/odometry index did not validate')
     else:
         print(f'RAW/odometry index: SKIP (verified) {len(base_stamps)} pairs', flush=True)
-    prepared = prepare_variant(base, bag, coefficients, frames, artifacts, release, schedule, work,
-                               ae_light=args.light, auto_policy=auto_policy,
-                               **({'blur_manifest':args.blur_manifest,'blur_diagnostics':args.blur_diagnostics}
-                                  if args.blur_manifest is not None else {}))
+    if args.nighthawk:
+        with NightHawkWorker(nh_python,nh_root,nh_checkpoint,nh_policy,args.nighthawk_device) as worker:
+            prepared=prepare_variant(base,bag,coefficients,frames,artifacts,release,None,work,
+                                     blur_manifest=args.blur_manifest,blur_diagnostics=args.blur_diagnostics,nighthawk=worker)
+    else:
+        prepared = prepare_variant(base, bag, coefficients, frames, artifacts, release, schedule, work,
+                                   ae_light=args.light, auto_policy=auto_policy,
+                                   **({'blur_manifest':args.blur_manifest,'blur_diagnostics':args.blur_diagnostics}
+                                      if args.blur_manifest is not None else {}))
     print(f'Prepared {len(rgb_pairs(prepared / "rgb.csv"))} exact stereo pairs', flush=True)
     if args.oracle_pixel_receipt is not None:
         verified = verify_selected_pixels(prepared, args.oracle_pixel_receipt)

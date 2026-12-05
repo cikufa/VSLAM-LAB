@@ -1,0 +1,15 @@
+# NightHawk paper/controller baseline. No OIS WRMSE or power/smoothness terms.
+# Physical exposure bounds are fixed to1..16ms (EV-2..+2 at4ms); light .1..1.
+# Published counter preserved: required_warnings3 currently means five violations.
+max_calls: 20
+initial_points: 5
+stopping_delta: 0.01
+stopping_nbest: 5
+threshold_percent: 15.0
+required_warnings: 3
+settle_ms: 500.0
+monitor_ms: 500.0
+width: 640
+height: 400
+seed: 0
+jobs: 2
