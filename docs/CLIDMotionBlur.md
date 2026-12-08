@@ -30,6 +30,14 @@ metadata, dense schedule and diagnostics are checksum-verified before reuse.
 The importer converts cached displacements with actual timestamp intervals;
 it does not run RAFT or coefficient inference. Missing/mismatched inputs fail.
 
+If either camera drops a frame, import and render only the exact timestamps
+present in both coefficient manifests. At least three matched pairs are needed.
+Reference images and RAFT jobs must use that common stereo timeline, including
+direct flow between the surviving frames across a gap. The importer divides each
+displacement by its actual timestamp interval; it never assumes a fixed frame
+rate or joins cached displacements from different intervals. Both original full
+coefficient manifests remain checksum-bound to the bundle.
+
 Complete data paths, CLI examples, diagnostic units and validation are documented
 in the sibling Lightning checkout's
 [shared renderer guide](../../lightning/docs/SHARED_BLUR_RENDERER.md).

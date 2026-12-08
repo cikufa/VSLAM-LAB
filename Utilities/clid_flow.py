@@ -1,8 +1,9 @@
 """Versioned, checksum-verified stereo flow inputs for the shared CLID renderer.
 
 Import existing RAFT caches once with this module's CLI. No neural inference or
-Lightning dependency. Stored fields are rectified640x400 pixels/second, with an
-explicit per-frame timestamp and a signed backward rule for the final frame.
+Lightning dependency. Only exact timestamps shared by both cameras are paired.
+Stored fields are rectified640x400 pixels/second, with an explicit per-frame
+timestamp and a signed backward rule for the final frame.
 """
 from __future__ import annotations
 from argparse import ArgumentParser
@@ -25,6 +26,13 @@ POLICY={'version':'cfa_4ms_tiling_variance_interpolation_v1',
 
 def file_hash(path):return sha256(Path(path).read_bytes()).hexdigest()
 def object_hash(value):return sha256(json.dumps(value,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+
+def _coefficient_timestamps(manifest):
+    stamps=[row['header_stamp_ns'] for row in manifest['frames']]
+    if any(type(t) is not int for t in stamps) or any(a>=b for a,b in zip(stamps,stamps[1:])):
+        raise ValueError('Coefficient timestamps must be unique increasing integers')
+    return stamps
 
 
 class FlowBundle:
@@ -67,12 +75,15 @@ class FlowBundle:
         meta=json.loads(manifest.read_text())
         if meta.get('camera')!=side or float(meta['calibration']['reference']['exposure_us'])!=4000:
             raise ValueError('Wrong camera or non4ms reference')
-        if [r['header_stamp_ns'] for r in meta['frames']]!=self.document['timestamps_ns']:
+        coefficient_stamps=set(_coefficient_timestamps(meta))
+        # A camera may have captured extra frames whose stereo mate was dropped.
+        # The bundle retains the shared timeline and the original manifest hash.
+        if any(t not in coefficient_stamps for t in self.document['timestamps_ns']):
             raise ValueError('Coefficient/flow timestamps differ')
         if timestamps is not None:
             requested=list(timestamps)
-            if len(set(requested))!=len(requested) or any(t not in self.rows[side] for t in requested):
-                raise ValueError('Unknown/duplicate prepared-frame timestamps')
+            if any(a>=b for a,b in zip(requested,requested[1:])) or any(t not in self.rows[side] for t in requested):
+                raise ValueError('Unknown/duplicate/reordered prepared-frame timestamps')
 
     def velocity(self,side,stamp):
         if self.path.read_bytes()!=self._bytes:raise ValueError('Blur manifest changed during rendering')
@@ -94,17 +105,23 @@ def import_raft(coefficients,reference,caches,jobs_paths,output):
     """Convert verified existing forward/backward displacements to a neutral bundle.
 
     Identity contains raw field bytes, actual input-image hashes, model settings,
-    both coefficient manifests and timestamp semantics. A changed input obtains a
-    new content directory; an existing complete bundle is verified before reuse.
+    both coefficient manifests and timestamp semantics. Reference images and
+    cached flow intervals must follow the exact common stereo timestamps, using
+    their actual elapsed times even across dropped frames. A changed input
+    obtains a new content directory; an existing complete bundle is verified
+    before reuse.
     """
     import cv2
     coefficients=Path(coefficients).resolve(strict=True);reference=Path(reference).resolve(strict=True)
     manifests={s:json.loads((coefficients/s/'manifest.json').read_text()) for s in SIDES}
-    stamps=[r['header_stamp_ns'] for r in manifests['left']['frames']]
-    if [r['header_stamp_ns'] for r in manifests['right']['frames']]!=stamps:raise ValueError('Stereo timestamps differ')
+    camera_stamps={side:set(_coefficient_timestamps(manifests[side])) for side in SIDES}
+    stamps=sorted(camera_stamps['left']&camera_stamps['right'])
+    if len(stamps)<3:raise ValueError('Fewer than three exact common stereo timestamps')
     with (reference/'relight.csv').open() as stream:
         controls=list(csv.DictReader(stream))
-    if len(controls)!=len(stamps) or any(float(r['light_commanded'])!=1 or float(r['exposure_ev'])!=0 for r in controls):
+    if [int(r['timestamp_ns']) for r in controls]!=stamps:
+        raise ValueError('Flow reference timestamps differ from common stereo timestamps')
+    if any(float(r['light_commanded'])!=1 or float(r['exposure_ev'])!=0 for r in controls):
         raise ValueError('Flow reference must be fixed full-light EV0 for all frames')
     specs={};all_jobs={};images={};source_hashes={}
     for side,number in zip(SIDES,(0,1)):
@@ -130,7 +147,8 @@ def import_raft(coefficients,reference,caches,jobs_paths,output):
     if specs['left']['checkpoint_sha256']!=specs['right']['checkpoint_sha256']:raise ValueError('Stereo RAFT checkpoints differ')
     spec={'policy':POLICY,'importer_sha256':file_hash(__file__),'numpy':np.__version__,
           'coefficient_manifests':{s:file_hash(coefficients/s/'manifest.json') for s in SIDES},
-          'models':specs,'raw_flow_sha256':source_hashes,'reference_images':images,'timestamps_ns':stamps}
+          'models':specs,'raw_flow_sha256':source_hashes,'reference_images':images,'timestamps_ns':stamps,
+          'pairing':'exact_common_header_timestamps'}
     root=Path(output).expanduser().resolve()/object_hash(spec);root.mkdir(parents=True,exist_ok=True)
     with (root/'.lock').open('a+b') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
