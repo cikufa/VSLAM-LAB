@@ -1,5 +1,10 @@
 # Shared CLID renderer contract
 
+This page records the brightness-only contract established on 2026-11-30,
+retained on `main`. The combined feature branch also provides the opt-in
+[shared motion-blur renderer](CLIDMotionBlur.md). Check the current
+[branch decision](agent_harness/L1.md) before changing either implementation.
+
 The canonical brightness-only implementation is
 [`Utilities/clid_renderer.py`](../Utilities/clid_renderer.py). The stereo pipeline
 imports it directly; Lightning imports this same module from its configured
@@ -41,4 +46,5 @@ weight studies cannot silently become native-renderer studies.
 2026-11-30 checks: five Davis001 frames x50states matched original cf12e9c native
 pixels and matched across Lightning NumPy2.4.6 / VSLAM NumPy2.5.1, OpenCV5.0.0.
 Additional real3frame cache/direct/replay/receipt check; no SLAM/tuning launched.
-No motion-blur model is part of this module.
+At that historical checkpoint, no motion-blur model was part of this module.
+The opt-in feature extension is documented in the motion-blur guide above.

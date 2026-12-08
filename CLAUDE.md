@@ -2,6 +2,12 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+Start by reading [AGENTS.md](AGENTS.md) and the
+[agent harness](docs/agent_harness/START_HERE.md). Read
+[L1](docs/agent_harness/L1.md) for current branch context and
+[L2](docs/agent_harness/L2.md) for durable decisions. Follow their memory-update
+protocol after meaningful work; the conventions below are general project guidance.
+
 ## What this is
 
 VSLAM-LAB is a framework for compiling, configuring, running, and evaluating Visual SLAM baselines against benchmark datasets from the CLI. It's Python, managed entirely through **pixi** (conda-based package manager) — there is no `pyproject.toml`/`requirements.txt`/`Makefile` at the top level.
@@ -21,7 +27,12 @@ Install pixi first (`curl -fsSL https://pixi.sh/install.sh | bash`), then all co
 
 `pixi.toml` defines a separate pixi environment per baseline (`droidslam`, `orbslam2`, `mast3rslam`, etc., plus `-dev` variants) since each SLAM system has different dependency/CUDA requirements.
 
-There is **no automated test suite**. To verify a change works, run the relevant experiment config, e.g. `pixi run vslamlab configs/test_exp_<name>.yaml` or `pixi run vslamlab configs/exp_debug.yaml`, targeting the baseline/dataset you touched.
+Automated Python `unittest` tests live in `tests/`. Run the relevant modules in
+the `vslamlab` environment. NightHawk GP parity needs the isolated
+`clid-nighthawk` environment; commands are in the
+[focused checks](docs/agent_harness/START_HERE.md#focused-checks).
+Native experiment configs are a separate validation step. Follow the harness's
+approval boundaries and sequential SLAM rule before launching an experiment.
 
 There's no linter/formatter configured yet. `ruff` is a reasonable option if one gets added later (as a pixi feature/environment) — not currently set up.
 

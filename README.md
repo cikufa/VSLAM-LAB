@@ -510,6 +510,12 @@ Incorporate new algorithms into the framework. Follow the guide in [Wiki: Integr
 For a reference implementation, see the VGGT-SLAM integration in commit [259f7ae](https://github.com/VSLAM-LAB/VSLAM-LAB/commit/259f7aec88d4576880f3cc98983660f508af13a9).
 
 
+## Agent context
+
+Coding agents should start with [AGENTS.md](AGENTS.md) and the
+[agent harness](docs/agent_harness/START_HERE.md) for current context, durable
+decisions, and dated handoff notes.
+
 ## License
 **VSLAM-LAB** is released under a **LICENSE.txt**. For a list of code dependencies which are not property of the authors of **VSLAM-LAB**, please check **docs/Dependencies.md**.
 
